@@ -19,7 +19,7 @@ import './index.css'
 //   - chains    : on travaille uniquement sur Sepolia
 //   - connectors: "injected" = MetaMask (ou tout wallet injecté dans le navigateur)
 //   - transports: on utilise notre RPC Alchemy pour lire la blockchain
-const wagmiConfig = createConfig({
+export const wagmiConfig = createConfig({
   chains: [sepolia],
   connectors: [injected()],
   transports: {

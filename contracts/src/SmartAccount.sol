@@ -81,7 +81,9 @@ contract SmartAccount is IAccount {
         _;
     }
     function _onlyOwner() internal view {
-        if (msg.sender != owner) revert NotOwner();
+        // address(this) : le SmartAccount s'appelle lui-même via execute()
+        // Ce cas ne peut arriver qu'après validation du owner par l'EntryPoint
+        if (msg.sender != owner && msg.sender != address(this)) revert NotOwner();
     }
 
     modifier onlyEntryPoint() {

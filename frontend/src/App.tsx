@@ -13,17 +13,15 @@ import { injected } from 'wagmi/connectors'
 import { sepolia } from 'wagmi/chains'
 import { FACTORY_ADDRESS, FACTORY_ABI, ACCOUNT_SALT } from './config'
 import { OwnerFlow } from './OwnerFlow'
+import { SessionKeyFlow } from './SessionKeyFlow'
+import { IndexerFeed } from './IndexerFeed'
 
 function App() {
-  const [tab, setTab] = useState<'owner' | 'session'>('owner')
+  const [tab, setTab] = useState<'owner' | 'session' | 'indexer'>('owner')
   const { address, isConnected } = useAccount()
   const { connect, isPending: isConnecting } = useConnect()
   const { disconnect } = useDisconnect()
 
-    // ── Adresse contrefactuelle du SmartAccount ────────────────────────────────
-  // useReadContract appelle factory.getAddress(ownerAddress, salt) sur Sepolia.
-  // "enabled: isConnected && !!address" : on ne fait la requête que si connecté.
-  // Les données sont automatiquement mises en cache et rafraîchies par wagmi.
   const { data: smartAccountAddress } = useReadContract({
     address:      FACTORY_ADDRESS,
     abi:          FACTORY_ABI,
@@ -34,52 +32,52 @@ function App() {
   })
 
   return (
-    <div style={{ maxWidth: 720, margin: '40px auto', padding: 24, fontFamily: 'monospace' }}>
-      <h1 style={{ borderBottom: '2px solid #333', paddingBottom: 12 }}>
-        ERC-4337 Smart Account Demo
-      </h1>
+    <div>
+      <h1>ERC-4337 Smart Account Demo</h1>
 
       {!isConnected ? (
-        <button onClick={() => connect({ connector: injected() })} disabled={isConnecting}>
+        <button className="btn btn-primary" onClick={() => connect({ connector: injected() })} disabled={isConnecting}>
           {isConnecting ? 'Connexion...' : 'Connecter MetaMask'}
         </button>
       ) : (
-        <div>
-          <p><strong>EOA (MetaMask) :</strong><br />{address}</p>
-          <p>
-            <strong>Smart Account :</strong><br />
-            {smartAccountAddress ?? 'Calcul en cours...'}
-          </p>
-          <button onClick={() => disconnect()}>Déconnecter</button>
-        </div>
+        <>
+          <div className="wallet-info">
+            <div style={{ marginBottom: 12 }}>
+              <div className="label">EOA (MetaMask)</div>
+              <div className="address">{address}</div>
+            </div>
+            <div>
+              <div className="label">Smart Account</div>
+              <div className="address">{smartAccountAddress ?? 'Calcul en cours...'}</div>
+            </div>
+          </div>
+
+          <button className="btn" onClick={() => disconnect()}>Déconnecter</button>
+        </>
       )}
 
-      {/* ── Onglets (visibles uniquement si connecté) ───────────────────── */}
       {isConnected && smartAccountAddress && (
         <>
-          <hr style={{ margin: '24px 0' }} />
-          <div style={{ display: 'flex', gap: 8, marginBottom: 24 }}>
-            <button
-              onClick={() => setTab('owner')}
-              style={{ fontWeight: tab === 'owner' ? 'bold' : 'normal', padding: '8px 16px' }}
-            >
+          <hr className="divider" />
+
+          <div className="tabs">
+            <button className={`tab ${tab === 'owner' ? 'active' : ''}`} onClick={() => setTab('owner')}>
               Owner Flow
             </button>
-            <button
-              onClick={() => setTab('session')}
-              style={{ fontWeight: tab === 'session' ? 'bold' : 'normal', padding: '8px 16px' }}
-            >
+            <button className={`tab ${tab === 'session' ? 'active' : ''}`} onClick={() => setTab('session')}>
               Session Key Flow
+            </button>
+            <button className={`tab ${tab === 'indexer' ? 'active' : ''}`} onClick={() => setTab('indexer')}>
+              Indexer
             </button>
           </div>
 
           {tab === 'owner' ? (
-            <OwnerFlow
-              ownerAddress={address!}
-              smartAccountAddress={smartAccountAddress}
-            />
+            <OwnerFlow ownerAddress={address!} smartAccountAddress={smartAccountAddress} />
+          ) : tab === 'session' ? (
+            <SessionKeyFlow smartAccountAddress={smartAccountAddress} />
           ) : (
-            <p>[ Session Key Flow — à implémenter ]</p>
+            <IndexerFeed />
           )}
         </>
       )}

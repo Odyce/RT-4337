@@ -1,14 +1,10 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // OwnerFlow.tsx
-//
-// Ce composant gère les deux actions du owner :
-//   1. Déployer le SmartAccount + appeler increment() en une seule UserOp
-//   2. Appeler increment() sur un compte déjà déployé
-//
-// Tout passe par sendUserOp(), qui construit, signe et soumet la UserOperation.
 // ─────────────────────────────────────────────────────────────────────────────
 import { useState } from 'react'
-import { useWalletClient, useReadContract } from 'wagmi'
+import { useReadContract, useSwitchChain } from 'wagmi'
+import { getWalletClient } from '@wagmi/core'
+import { wagmiConfig } from './main'
 import { createPublicClient, encodeFunctionData, http } from 'viem'
 import { getUserOperationHash, entryPoint07Abi } from 'viem/account-abstraction'
 import { createPimlicoClient } from 'permissionless/clients/pimlico'
@@ -21,9 +17,6 @@ import {
   ACCOUNT_SALT
 } from './config'
 
-// Signature factice de 65 bytes utilisée uniquement pour l'estimation de gas.
-// L'EntryPoint a besoin d'une signature de la bonne taille pour calculer le gas,
-// mais elle n'est pas validée à ce stade.
 const DUMMY_SIGNATURE = `0x${'ec'.repeat(65)}` as `0x${string}`
 
 interface Props {
@@ -31,14 +24,19 @@ interface Props {
   smartAccountAddress: `0x${string}`
 }
 
+// Déduit la classe CSS du status à partir de son contenu
+function statusClass(s: string) {
+  if (s.startsWith('✅')) return 'status success'
+  if (s.startsWith('❌')) return 'status error'
+  return 'status loading'
+}
+
 export function OwnerFlow({ ownerAddress, smartAccountAddress }: Props) {
   const [status, setStatus]     = useState('')
   const [isLoading, setLoading] = useState(false)
 
-  // walletClient = le signer MetaMask, fourni par wagmi
-  const { data: walletClient } = useWalletClient()
+  const { switchChainAsync } = useSwitchChain()
 
-  // Lecture du compteur on-chain — se rafraîchit via refetchCount()
   const { data: count, refetch: refetchCount } = useReadContract({
     address:      COUNTER_ADDRESS,
     abi:          COUNTER_ABI,
@@ -47,133 +45,107 @@ export function OwnerFlow({ ownerAddress, smartAccountAddress }: Props) {
     chainId:      sepolia.id,
   })
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // sendUserOp — construit et soumet une UserOperation complète
-  //
-  // @param innerData  calldata de la fonction cible (ex: increment())
-  // @param deploy     true = inclure le déploiement du SmartAccount dans la UserOp
-  // ─────────────────────────────────────────────────────────────────────────
   async function sendUserOp(innerData: `0x${string}`, deploy: boolean) {
-    if (!walletClient) { setStatus('❌ Wallet non connecté'); return }
     setLoading(true)
     setStatus('')
 
     try {
-      // ── Clients ──────────────────────────────────────────────────────────
-      // publicClient : lit la blockchain (nonce, bytecode, etc.)
-      const publicClient = createPublicClient({
-        chain:     sepolia,
-        transport: http(RPC_URL),
-      })
+      await switchChainAsync({ chainId: sepolia.id })
+      const wc = await getWalletClient(wagmiConfig, { chainId: sepolia.id })
+      if (!wc) { setStatus('❌ Wallet non connecté'); return }
 
-      // pimlicoClient : bundler Pimlico — estimation gas, envoi UserOp
+      const publicClient = createPublicClient({
+        chain: sepolia, transport: http(RPC_URL),
+      })
       const pimlicoClient = createPimlicoClient({
-        transport:  http(PIMLICO_URL),
-        chain:      sepolia,
+        transport: http(PIMLICO_URL), chain: sepolia,
         entryPoint: { address: ENTRY_POINT, version: '0.7' },
       })
 
-      // ── Étape 1 : nonce ──────────────────────────────────────────────────
-      // L'EntryPoint stocke un nonce par compte pour éviter les replays.
-      // getNonce(sender, key=0) → nonce séquentiel classique
       setStatus('Récupération du nonce...')
       const nonce = await publicClient.readContract({
-        address:      ENTRY_POINT,
-        abi:          entryPoint07Abi,
-        functionName: 'getNonce',
-        args:         [smartAccountAddress, BigInt(0)],
+        address: ENTRY_POINT, abi: entryPoint07Abi,
+        functionName: 'getNonce', args: [smartAccountAddress, BigInt(0)],
       })
 
-      // ── Étape 2 : callData ───────────────────────────────────────────────
-      // Le callData de la UserOp = appel à SmartAccount.execute(target, value, data)
-      // execute() sera appelé par l'EntryPoint après validation
       const callData = encodeFunctionData({
-        abi:          SMART_ACCOUNT_ABI,
-        functionName: 'execute',
-        args:         [COUNTER_ADDRESS, BigInt(0), innerData],
+        abi: SMART_ACCOUNT_ABI, functionName: 'execute',
+        args: [COUNTER_ADDRESS, BigInt(0), innerData],
       })
 
-      // ── Étape 3 : factoryData (déploiement uniquement) ───────────────────
-      // Si le compte n'existe pas encore, on inclut :
-      //   factory     = adresse de la SmartAccountFactory
-      //   factoryData = encodage de createAccount(owner, salt)
-      // L'EntryPoint appellera factory.createAccount() avant execute()
       const factory     = deploy ? FACTORY_ADDRESS : undefined
       const factoryData = deploy
-        ? encodeFunctionData({
-            abi:          FACTORY_ABI,
-            functionName: 'createAccount',
-            args:         [ownerAddress, ACCOUNT_SALT],
-          })
+        ? encodeFunctionData({ abi: FACTORY_ABI, functionName: 'createAccount', args: [ownerAddress, ACCOUNT_SALT] })
         : undefined
 
-      // ── Étape 4 : estimation du gas ──────────────────────────────────────
-      // On envoie la UserOp sans gas défini + signature factice.
-      // Le bundler simule l'exécution et retourne les limites de gas nécessaires.
-      setStatus('Estimation du gas...')
-      const gasEstimate = await pimlicoClient.estimateUserOperationGas({
-        sender:      smartAccountAddress,
-        nonce,
-        factory,
-        factoryData,
-        callData,
-        signature:   DUMMY_SIGNATURE,
-       })
-
-      // ── Étape 5 : prix du gas ────────────────────────────────────────────
-      // Pimlico fournit 3 niveaux (slow/standard/fast).
-      // On prend "fast" pour une confirmation rapide en démo.
+      setStatus('Préparation du gas...')
+      const gasEstimate = {
+        verificationGasLimit: deploy ? BigInt(1000000) : BigInt(200000),
+        callGasLimit:         BigInt(200000),
+        preVerificationGas:   BigInt(200000),
+      }
       const gasPrice = await pimlicoClient.getUserOperationGasPrice()
 
-      // ── UserOp complète (sans signature finale) ──────────────────────────
       const userOp = {
-        sender:               smartAccountAddress,
-        nonce,
-        factory,
-        factoryData,
-        callData,
+        sender: smartAccountAddress, nonce, factory, factoryData, callData,
         ...gasEstimate,
         maxFeePerGas:         gasPrice.fast.maxFeePerGas,
         maxPriorityFeePerGas: gasPrice.fast.maxPriorityFeePerGas,
         signature:            DUMMY_SIGNATURE,
       }
 
-      // ── Étape 6 : hash de la UserOp ──────────────────────────────────────
-      // getUserOperationHash calcule le hash selon la spec ERC-4337 v0.7 :
-      // keccak256(abi.encode(keccak256(packUserOp(userOp)), entryPoint, chainId))
-      // C'est exactement ce hash que validateUserOp() vérifie côté contrat.
       const userOpHash = getUserOperationHash({
-        userOperation:      userOp,
-        entryPointAddress:  ENTRY_POINT,
-        entryPointVersion:  '0.7',
-        chainId:            sepolia.id,
+        userOperation: userOp, entryPointAddress: ENTRY_POINT,
+        entryPointVersion: '0.7', chainId: sepolia.id,
       })
 
-      // ── Étape 7 : signature MetaMask ─────────────────────────────────────
-      // signMessage({ raw: hash }) signe le hash avec le préfixe EIP-191.
-      // → correspond exactement à toEthSignedMessageHash() dans validateUserOp()
       setStatus('En attente de la signature MetaMask...')
-      const signature = await walletClient.signMessage({
-        message: { raw: userOpHash },
-      })
+      const signature = await wc.signMessage({ message: { raw: userOpHash } })
 
-      // ── Étape 8 : envoi au bundler ───────────────────────────────────────
-      // Pimlico reçoit la UserOp, la valide, puis la soumet à l'EntryPoint.
       setStatus('Envoi au bundler Pimlico...')
-      const opHash = await pimlicoClient.sendUserOperation({
-        ...userOp,
+      const userOpToSend: Record<string, unknown> = {
+        sender:               userOp.sender,
+        nonce:                `0x${userOp.nonce.toString(16)}`,
+        callData:             userOp.callData,
+        callGasLimit:         `0x${userOp.callGasLimit.toString(16)}`,
+        verificationGasLimit: `0x${userOp.verificationGasLimit.toString(16)}`,
+        preVerificationGas:   `0x${userOp.preVerificationGas.toString(16)}`,
+        maxFeePerGas:         `0x${userOp.maxFeePerGas.toString(16)}`,
+        maxPriorityFeePerGas: `0x${userOp.maxPriorityFeePerGas.toString(16)}`,
         signature,
+      }
+      if (deploy && userOp.factory && userOp.factoryData) {
+        userOpToSend.factory     = userOp.factory
+        userOpToSend.factoryData = userOp.factoryData
+      }
+
+      const rpcResponse = await fetch(PIMLICO_URL, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_sendUserOperation', params: [userOpToSend, ENTRY_POINT] }),
       })
+      const rpcResult = await rpcResponse.json()
+      if (rpcResult.error) throw new Error(rpcResult.error.message ?? JSON.stringify(rpcResult.error))
+      const opHash = rpcResult.result as `0x${string}`
 
-      // ── Étape 9 : attente de confirmation ────────────────────────────────
       setStatus(`UserOp envoyée (${opHash.slice(0, 10)}...) — attente confirmation...`)
-      const receipt = await pimlicoClient.waitForUserOperationReceipt({ hash: opHash })
+      let receipt = null
+      for (let i = 0; i < 30; i++) {
+        await new Promise(r => setTimeout(r, 3000))
+        const pollResponse = await fetch(PIMLICO_URL, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getUserOperationReceipt', params: [opHash] }),
+        })
+        const pollResult = await pollResponse.json()
+        if (pollResult.result) { receipt = pollResult.result; break }
+      }
 
-      if (receipt.success) {
+      if (receipt?.success) {
         setStatus(`✅ Succès ! Tx : ${receipt.receipt.transactionHash.slice(0, 18)}...`)
-        await refetchCount() // rafraîchit le compteur affiché
-      } else {
+        await refetchCount()
+      } else if (receipt) {
         setStatus('❌ UserOp échouée on-chain')
+      } else {
+        setStatus('❌ Timeout — vérifie sur Sepolia Etherscan')
       }
 
     } catch (err: any) {
@@ -183,48 +155,34 @@ export function OwnerFlow({ ownerAddress, smartAccountAddress }: Props) {
     }
   }
 
-  // ── Handlers ──────────────────────────────────────────────────────────────
-
-  // Premier appel : déploie le compte ET incrémente en une seule UserOp
   async function handleDeployAndIncrement() {
     const data = encodeFunctionData({ abi: COUNTER_ABI, functionName: 'increment' })
     await sendUserOp(data, true)
   }
 
-  // Appels suivants : le compte est déjà déployé
   async function handleIncrement() {
     const data = encodeFunctionData({ abi: COUNTER_ABI, functionName: 'increment' })
     await sendUserOp(data, false)
   }
 
-  // ── Rendu ──────────────────────────────────────────────────────────────────
   return (
     <div>
       <h2>Owner Flow</h2>
 
-      <p>
-        <strong>Compteur actuel :</strong>{' '}
-        {count !== undefined ? count.toString() : '...'}
-      </p>
+      <div className="counter-display">
+        Compteur : {count !== undefined ? count.toString() : '...'}
+      </div>
 
-      <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-        {/* Bouton 1 : à utiliser la première fois (déploiement + action) */}
-        <button onClick={handleDeployAndIncrement} disabled={isLoading}>
-          {isLoading ? '...' : '🚀 Déployer + Incrémenter'}
+      <div className="btn-row">
+        <button className="btn" onClick={handleDeployAndIncrement} disabled={isLoading}>
+          {isLoading ? '...' : 'Déployer + Incrémenter'}
         </button>
-
-        {/* Bouton 2 : à utiliser une fois le compte déployé */}
-        <button onClick={handleIncrement} disabled={isLoading}>
-          {isLoading ? '...' : '➕ Incrémenter'}
+        <button className="btn btn-primary" onClick={handleIncrement} disabled={isLoading}>
+          {isLoading ? '...' : 'Incrémenter'}
         </button>
       </div>
 
-      {/* Bloc de statut — affiche l'étape en cours ou le résultat */}
-      {status && (
-        <p style={{ padding: 12, background: '#f5f5f5', borderRadius: 4, wordBreak: 'break-all' }}>
-          {status}
-        </p>
-      )}
+      {status && <div className={statusClass(status)}>{status}</div>}
     </div>
   )
 }
